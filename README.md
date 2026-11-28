@@ -3,7 +3,7 @@
 DS-LoRA adds sparsely routed low-rank updates to selected recursion depths in
 Mixture-of-Recursions (MoR). This implementation is based on the official MoR
 release by Bae et al. and is intended for new comparisons and extensions.
-[DS-LoRA paper](https://doi.org/10.1016/j.eswa.2026.132390) 路
+[DS-LoRA paper](https://doi.org/10.1016/j.eswa.2026.132390) |
 [MoR source at the upstream revision](https://github.com/raymin0223/mixture_of_recursions/tree/82c97f29cd140efa01f5cc4fe0de73a4c3b6ffd6)
 
 **Paper training code.** The published DS-LoRA results were produced with the
