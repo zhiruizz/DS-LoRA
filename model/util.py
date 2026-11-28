@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os
 import warnings
 
@@ -51,6 +53,7 @@ def load_model_from_config(cfg: DictConfig):
         
     attn_implementation = cfg.get("attn_implementation", "flash_attention_2")
     torch_dtype = get_torch_dtype(cfg)
+    use_local_files = cfg.get("local_files_only", local_files_only)
     
     if cfg.use_pretrained_weights:
         print("Loading model from pretrained weights...")
@@ -59,7 +62,7 @@ def load_model_from_config(cfg: DictConfig):
             cfg.model_name_or_path,
             attn_implementation=attn_implementation, 
             torch_dtype=torch_dtype,
-            local_files_only=local_files_only,
+            local_files_only=use_local_files,
         )
                 
     else:
@@ -68,7 +71,7 @@ def load_model_from_config(cfg: DictConfig):
             cfg.model_name_or_path,
             attn_implementation=attn_implementation, 
             torch_dtype=torch_dtype,
-            local_files_only=local_files_only,
+            local_files_only=use_local_files,
         )
         
         if cfg.get("model_config") is not None:

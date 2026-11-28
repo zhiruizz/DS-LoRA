@@ -1,219 +1,138 @@
-# Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation (NeurIPS 2025)
+# Depth-Selective LoRA on Mixture-of-Recursions
 
-<a href="https://arxiv.org/abs/2507.10524"><img src="https://img.shields.io/badge/Paper-arXiv:2507.10524-Green"></a>
-<a href="https://github.com/raymin0223/mixture_of_recursions?tab=readme-ov-file#-bibtex"><img src="https://img.shields.io/badge/Paper-BibTex-yellow"></a>
+DS-LoRA adds sparsely routed low-rank updates to selected recursion depths in
+Mixture-of-Recursions (MoR). This implementation is based on the official MoR
+release by Bae et al. and is intended for new comparisons and extensions.
+[DS-LoRA paper](https://doi.org/10.1016/j.eswa.2026.132390) 路
+[MoR source at the upstream revision](https://github.com/raymin0223/mixture_of_recursions/tree/82c97f29cd140efa01f5cc4fe0de73a4c3b6ffd6)
 
-**[Sangmin Bae](https://scholar.google.com/citations?hl=en&user=T5rHY14AAAAJ)<sup>1\*</sup> &nbsp; [Yujin Kim](https://scholar.google.com/citations?hl=en&user=17yTpxsAAAAJ&hl)<sup>1\*</sup> &nbsp; [Reza Bayat](https://scholar.google.com/citations?hl=en&user=58et-JMAAAAJ)<sup>2\*</sup> &nbsp; [Sungnyun Kim](https://scholar.google.com/citations?hl=en&user=DsWny60AAAAJ&hl)<sup>1</sup> &nbsp; [Jiyoun Ha](https://scholar.google.com/citations?hl=en&user=tTBHK54AAAAJ)<sup>3</sup> &nbsp; [Tal Schuster](https://scholar.google.com/citations?hl=en&user=oo8QRmIAAAAJ)<sup>4</sup> &nbsp; [Adam Fisch](https://scholar.google.com/citations?hl=en&user=LYRkQhMAAAAJ&hl)<sup>4</sup>  &nbsp; [Hrayr Harutyunyan](https://scholar.google.com/citations?hl=en&user=GaCGz8wAAAAJ)<sup>5</sup>  &nbsp; [Ziwei Ji](https://scholar.google.com/citations?hl=en&user=3l_6H5sAAAAJ)<sup>4</sup> &nbsp; [Aaron Courville](https://scholar.google.com/citations?hl=en&user=km6CP8cAAAAJ)<sup>2,6&dagger;</sup> &nbsp; [Se-Young Yun](https://scholar.google.com/citations?hl=en&user=X_IAjb8AAAAJ)<sup>1&dagger;</sup>**.  
-<sup>**1**</sup>KAIST AI &nbsp; <sup>**2**</sup>Mila &nbsp; <sup>**3**</sup>Google Cloud &nbsp;  <sup>**4**</sup>Google DeepMind &nbsp; <sup>**5**</sup>Google Research &nbsp; <sup>**6**</sup>Université de Montréal    
-\*Equal contribution. &nbsp; &dagger;Corresponding authors.
+**Paper training code.** The published DS-LoRA results were produced with the
+authors' earlier, independent MoR implementation. That training code is preserved
+on [`archive/original-implementation`](https://github.com/zhiruizz/DS-LoRA/tree/archive/original-implementation)
+at commit `6f0ae29`. This branch is a later integration with the official MoR
+codebase and uses its backbone, routing, and training pipeline.
 
-<p align="left">
-<img width="700" src="asset/mor_fig1.png">
-</p>
+## How it works
 
+Each selected recursion depth has its own gate and adapters. The gate takes the
+normalized post-attention residual at the last decoder block of that recursion.
+A SiLU MLP produces `K+1` logits per MoR-selected token. Top-1 route 0 uses the
+shared FFN alone. Other routes add a single adapter in parallel with the shared
+FFN, with update `(alpha / rank) * B_k(A_k(x))`. The up-projection starts at
+zero, so the augmented model starts with the same logits as the matched MoR
+baseline. The backbone, MoR routers, and DS-LoRA modules are trained jointly.
 
-## 🔥 Research Motivation
+The usage penalty is the squared difference between the **hard** fraction of
+eligible tokens that pick an adapter and a target. The backward pass uses the
+mean non-skip softmax probability as a straight-through gradient for that
+fraction. A selected route also gets a straight-through language-model gradient
+from its probability, with unit adapter weight in the forward pass. These are
+training choices for the upstream port. The target is a regularizer. Gate evaluation
+and sparse adapter execution add work, so compare measured throughput or FLOPs
+separately from matched training tokens.
 
-**Early-exiting [[CALM](https://arxiv.org/abs/2207.07061)]**, an Adaptive Computation technique, helps LLMs run more efficiently by allowing them to skip unnecessary computations when they're confident in their predictions. This creates dynamic pathways through the model. However, putting early-exiting into practice faces **two main bottlenecks**:
-1.  **Missing Key-Value (KV) cache problem:** 
-    When tokens exit early, they skip computing the KV pairs for remained deeper layers. But these missing values are essential for decoding future tokens, and trying to approximate them often hurts performance.   
+## Compare MoR and DS-LoRA
 
-2.  **Inefficient batched inference:** 
-    Tokens that exit early end up waiting for others in the same batch to finish their full computation. This "idling" prevents efficient batching and wastes processing time.
-    
-Previous work tackled these challenges individually:
-
-*  **[FREE Framework](https://arxiv.org/abs/2310.05424)** 
-    addressed the missing KV cache problem using **parallel decoding** (an early form of self-speculative decoding), which efficiently computes the exact KV pairs for early-exited tokens. However, compatibility with batch inference remained poor.
-
-*  **[Recursive Transformers](https://arxiv.org/abs/2410.20672)** 
-    aimed to mitigate inefficient batched inference through **parameter sharing**, enabling tokens at different depths to be processed together. Yet, two separate training processes for integrating parameter sharing and early-exiting degraded performance, and this model still required handling the missing KV cache.
-
-
-Our new research **[[MoR](https://arxiv.org/abs/2507.10524)]** introduces a **unified framework** that directly tackles both the missing KV cache and batched inference issues. We achieve this with a ✨ **routing mechanism** trained end-to-end effectively, which dynamically assigns the optimal recursion depth to each token. We further enhance this by introducing a ✨ **recursion-wise KV caching strategy** that selectively stores KV pairs, resolving the missing cache problem while optimizing memory usage.
-We achieve up to **2× greater inference throughput** compared to standard transformers at similar accuracy, while also reducing total training FLOPs and memory requirements.
-
-
-
-
-## 🏃 Environment Setup
-
-To get started, follow these steps to set up your development environment. We recommend using `conda` for dependency management.
-
-1.  **Create and Activate Conda Environment:**
-    ```bash
-    conda create -n mor python=3.12
-    conda activate mor
-    ```
-
-2.  **Install Required Packages:**
-    First, ensure your `pip` and `setuptools` are up to date. Then, install `torch` and the dependencies listed in [requirements.txt](https://github.com/raymin0223/mixture_of_recursions/tree/main/requirements.txt).
-
-    **Note:** We specifically used `torch==2.6.0+cu124`, `flash_attn==2.7.4.post1`, and `transformers==4.52.4`. If you encounter issues, consider these exact versions.
-
-    ```bash
-    pip install --upgrade pip
-    pip install --upgrade setuptools
-    pip install torch
-    pip install -r requirements.txt
-    # If you experience issues with flash-attn, try:
-    # pip install flash-attn --no-build-isolation
-    ```
-
-
-## 📚 Dataset Download
-
-Our models are pretrained on a deduplicated subset of the **FineWeb-Edu** dataset, available as part of the [SmolLM-Corpus](https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus).
-
-Follow these steps to download and prepare the dataset:
-
-1.  **Create Data Directories:**
-    Create the necessary directories (`hf_cache`, `hf_datasets`, `hf_models`, and `results`) under your designated data path. Replace `{your_data_path}` with your actual path.
-
-    ```bash
-    mkdir -p {your_data_path}/mixture_of_recursions/hf_cache
-    mkdir -p {your_data_path}/mixture_of_recursions/hf_datasets
-    mkdir -p {your_data_path}/mixture_of_recursions/hf_models
-    mkdir -p {your_data_path}/mixture_of_recursions/results
-    ```
-
-2.  **Create Symbolic Links:**
-    Establish symbolic links from your data path to your project's current path. Replace `{your_data_path}` and `{your_project_path}` accordingly.
-
-    ```bash
-    ln -s {your_data_path}/mixture_of_recursions/* {your_project_path}/mixture_of_recursions/
-    ```
-
-3.  **Download Pretraining Corpus:**
-    Execute the provided script to download the `fineweb-edu-dedup` dataset.
-
-    ```bash
-    bash lm_dataset/download_scripts/download_fineweb-edu-dedup.sh
-    ```
-
-4.  **Move Cached Dataset:**
-    Move the cached dataset to the `DATA_DIR` as specified in [lm_dataset/load_dataset.py](https://github.com/raymin0223/mixture_of_recursions/blob/884fa5a0b4fb4c886f55bd7f62d8a2750cdb4773/lm_dataset/load_dataset.py#L16-L27). This ensures the dataset is located in the correct directory for loading. You can do steps 3 and 4 together by downloading the dataset using the script at [download_langauge_modeling_datasets.sh](https://github.com/raymin0223/mixture_of_recursions/blob/main/lm_dataset/download_scripts/download_langauge_modeling_datasets.sh).
-
-
-## 🔎 Implementation Overview
-
-### 👉 Dataset and Data Handling
-
-For details on the dataset used, please refer to the [lm_dataset](https://github.com/raymin0223/mixture_of_recursions/tree/main/lm_dataset) directory. We used our custom language modeling dataset class for this project. There are opportunities for optimization:
-1. Improving the loading speed of the data `state_dict` when restarting interrupted training. 
-2. Additionally, our current input packing allows for attention across different documents, which could be mitigated by integrating future advancements like [FlexAttention](https://pytorch.org/blog/flexattention/).
-
-
-### 👉 MoR Architecture
-
-Our models are built upon the Llama architecture, specifically by modifying the [LlamaForCausalLM](https://github.com/huggingface/transformers/blob/v4.53.2/src/transformers/models/llama/modeling_llama.py#L475-L581) class.
-The Expert-choice and Token-choice versions of our MoR architecture can be found in [expert_choice_router.py](https://github.com/raymin0223/mixture_of_recursions/tree/main/model/mor_model/expert_choice_router.py) and [token_choice_router.py](https://github.com/raymin0223/mixture_of_recursions/tree/main/model/mor_model/token_choice_router.py), respectively. 
-
-The high-level routing process follows these steps:
-
-1.  **Obtain Indices:**
-    Get indices from the top-k selections of the routers.
-
-2.  **Index Tokens:**
-    Index the current tokens using these obtained indices. For expert-choice, we can avoid variable-length complexities since all samples have the same length. However, for token-choice, we handle variable lengths by adding padding using `rnn_utils.pad_sequence`.
-
-3.  **Compute Shared Blocks:** 
-    Perform computations on the shared blocks once.
-
-4.  **Scatter and Combine:**
-    `scatter_add` the computed tokens back to their original shape using the previously obtained indices.
-
-5.  **Repeat:**
-    Repeat this process for the desired number of recursions.
-
-**Note:**  We believe further optimizations are possible through the use of `FlexAttention` and `grouped_mm`. 
-Moreover in case of KV sharing, we computed all sequences against a shared KV cache for simplicity. The outputs for tokens participating in a specific recursion were then extracted by masking.
-
-## 🚆 Training and Evaluation
-
-### 👉 Configuration Generation
-
-To streamline the creation of training and evaluation scripts, we made an automated Python utility: [generate_pretrain_eval_fewshot_configs.py](https://github.com/raymin0223/mixture_of_recursions/tree/main/util/generate_pretrain_eval_fewshot_configs.py). By specifying your custom config name and providing arguments, the script will automatically generate a YAML file for your configuration. This script will generate configurations based on `example.yaml` files located under [conf/pretrain](https://github.com/raymin0223/mixture_of_recursions/tree/main/conf/pretrain) or [conf/eval_fewshot](https://github.com/raymin0223/mixture_of_recursions/tree/main/conf/eval_fewshot). 
-
-To generate a configuration, simply run:
+Use Python 3.11 or 3.12. Install a PyTorch 2.7 build for your platform and the
+dependencies for the plain PyTorch training and validation path.
 
 ```bash
-python util/generate_pretrain_eval_fewshot_configs --name {config_name}
-# Example: python util/generate_pretrain_eval_fewshot_configs --name 250720_pretrain_smollm-360m_rec3_middle_cycle_random_lr3e-3_mor_expert_linear_alpha_0.1_sigmoid_aux_loss_0.001
+python -m pip install "torch==2.7.1" "transformers==4.52.4" "accelerate==1.7.0" \
+  "datasets==3.6.0" hydra-core boto3 smart_open
 ```
 
-
-### 👉 Training Setup
-
-We typically conducted training using 4 H100 or A100 GPUs. For distributed training, we leveraged either `Accelerate` or `DeepSpeed` ZeRO Stage 2. Exploring FSDP, Tensor Parallelism, and Pipeline Parallelism for MoR models is left for future work.
-
-
-Here are the training commands for both versions:
-
+From the repository root, use the same [configuration](conf/pretrain/ds_lora.yaml)
+for both runs. Fresh run names keep checkpoints separate. The configuration uses
+the raw WikiText-103 train split, a SmolLM tokenizer and model configuration, and
+random weights. It uses eager attention and FP32 by default.
 
 ```bash
-# DeepSpeed
-HYDRA_FULL_ERROR=1 deepspeed --include localhost:0,1,2,3 --no_local_rank --master_port 25720 pretrain.py --config-name example
-
-# Accelerate
-HYDRA_FULL_ERROR=1 CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --config_file acc_configs/default_config.yaml --main_process_port 25720 pretrain.py --config-name example
+python pretrain.py --config-name ds_lora name=mor_baseline mor.ds_lora.enabled=false
+python pretrain.py --config-name ds_lora name=ds_lora_final_depth
 ```
 
-
-### 👉 Evaluation
-
-Few-shot accuracy was measured using [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness).
-
-Here are the evaluation commands:
+Evaluate their final checkpoints on the WikiText-103 validation split. The
+evaluator reads the resolved configuration stored alongside each checkpoint and
+reports next-token loss and perplexity over the same fixed-length blocks. Use
+`--sample_number` to set the evaluation limit (500 blocks by default).
 
 ```bash
-# DeepSpeed
-HYDRA_FULL_ERROR=1 deepspeed --include localhost:0,1,2,3 --no_local_rank --master_port 23393 eval_fewshot.py --config-name example
-
-# Accelerate
-HYDRA_FULL_ERROR=1 CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --config_file acc_configs/default_config.yaml --main_process_port 23393 eval_fewshot.py --config-name example
+python evaluate_fineweb_test.py --dataset wikitext103_validation \
+  --exp_names mor_baseline ds_lora_final_depth
 ```
 
-You can also evaluate the validation loss using [evaluate_fineweb_test.py](https://github.com/raymin0223/mixture_of_recursions/tree/main/evaluate_fineweb_test.py). We specifically measure validation loss for scaling laws analysis.
+For evaluation with a local copy of the official split, pass
+`--validation_file PATH_TO_PARQUET`.
+[WikiText-103 validation parquet](https://huggingface.co/datasets/Salesforce/wikitext/blob/main/wikitext-103-raw-v1/validation-00000-of-00001.parquet)
 
+Keep the seed, data, tokenization, sequence length, training steps, effective
+batch size, and MoR settings fixed. The training log reports LM loss, the weighted
+`ds_lora_usage_loss`, and the hard adapter fraction as `ds_lora_usage_depth_<depth>`,
+averaged over microbatches and workers.
 
-### 👉 Combined Training and Evaluation
+| Hydra setting | Default | Meaning |
+| --- | --- | --- |
+| `mor.ds_lora.enabled` | `true` | Set to `false` for the upstream MoR baseline |
+| `mor.ds_lora.depths` | `[-1]` | Zero-based recursion depths. Negative indices count back from the final recursion |
+| `mor.ds_lora.num_adapters` | `2` | Number of available adapters per configured depth |
+| `mor.ds_lora.rank` | `2` | Rank of each adapter |
+| `mor.ds_lora.gate_hidden_size` | `32` | DS-LoRA gate MLP width |
+| `mor.ds_lora.alpha` | `1.0` | Low-rank scaling numerator |
+| `mor.ds_lora.temperature` | `1.2` | Gate softmax temperature |
+| `mor.ds_lora.usage_target` | `0.10` | Target adapter fraction among eligible tokens |
+| `mor.ds_lora.usage_coeff` | `0.01` | Usage penalty weight |
 
-To run training and few-shot evaluation concurrently with a single command, execute the following shell script:
-```bash
-bash scripts/pretrain_eval_fewshot.sh {launcher} {wandb_mode} {gpu_indices} {exp1_config} {exp2_config} ...
-# Example: bash scripts/pretrain_eval_fewshot.sh deepspeed online 0,1,2,3 250720_pretrain_smollm-360m_rec3_middle_cycle_random_lr3e-3_mor_expert_linear_alpha_0.1_sigmoid_aux_loss_0.001
-```
+For a single-adapter ablation, pass `mor.ds_lora.num_adapters=1`. For the last
+two recursions, pass `'mor.ds_lora.depths=[-2,-1]'`. DS-LoRA supports the
+expert-choice path with `cycle` and `middle_cycle` sharing. The example runs
+with gradient checkpointing and KV sharing disabled. For the upstream
+distributed launch recipes and baseline presets, see the
+[MoR documentation](https://github.com/raymin0223/mixture_of_recursions/blob/82c97f29cd140efa01f5cc4fe0de73a4c3b6ffd6/README.md).
 
+Run the CPU regression tests with `python -m unittest discover -s tests -v`.
+They cover baseline equivalence at initialization, sparse dispatch, the usage
+gradient, empty routes, and a checkpoint round trip.
 
-## ✅ Pretrained Checkpoints
+## Citation
 
-We share pretrained checkpoints for our 360M parameter Vanilla, Recursive, and MoR models in [Google Drive](https://drive.google.com/drive/folders/1pYKJOu2aBGC-jgoWbfP6T_vqEYtUVxa4?usp=drive_link). Move checkpoints under `./checkpoints` folder.
+Please cite DS-LoRA and the upstream MoR paper when using this implementation.
 
-Alternatively, you can use the following commands to download them, but please be aware of a potential bug:
+```bibtex
+@article{zhu2026dslora,
+  author  = {Zhirui Zhu and Li Feng and Qinglin Zhao},
+  title   = {Depth-selective {LoRA}: Augmenting Mixture-of-Recursions with Sparse Low-Rank Adaptation},
+  journal = {Expert Systems with Applications},
+  volume  = {322},
+  pages   = {132390},
+  year    = {2026},
+  doi     = {10.1016/j.eswa.2026.132390}
+}
 
-```bash
-pip install gdown
+@inproceedings{bae2025mixtureofrecursions,
+  author    = {Sangmin Bae and Yujin Kim and Reza Bayat and Sungnyun Kim and Jiyoun Ha and
+               Tal Schuster and Adam Fisch and Hrayr Harutyunyan and Ziwei Ji and
+               Aaron C. Courville and Se-Young Yun},
+  title     = {Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation},
+  booktitle = {Advances in Neural Information Processing Systems},
+  volume    = {38},
+  pages     = {96572--96617},
+  year      = {2025},
+  doi       = {10.52202/085713-3229}
+}
 
-mkdir -p checkpoints
-gdown --folder 'https://drive.google.com/drive/folders/1pYKJOu2aBGC-jgoWbfP6T_vqEYtUVxa4?usp=sharing' -O checkpoints
-```
-
-Additionally, you can find a script to explore the routing behavior of the expert-choice MoR model in the `notebooks/250727_get_mor_routing_decision.ipynb` notebook.
-
-
-## 🙏 BibTeX
-
-If you find our work useful, please cite it as:
-
-```
-@misc{bae2025mixtureofrecursionslearningdynamicrecursive,
-    title={Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation}, 
-    author={Sangmin Bae and Yujin Kim and Reza Bayat and Sungnyun Kim and Jiyoun Ha and Tal Schuster and Adam Fisch and Hrayr Harutyunyan and Ziwei Ji and Aaron Courville and Se-Young Yun},
-    year={2025},
-    eprint={2507.10524},
-    archivePrefix={arXiv},
-    primaryClass={cs.CL},
-    url={https://arxiv.org/abs/2507.10524}, 
+@misc{hu2021lora,
+  author        = {Edward J. Hu and Yelong Shen and Phillip Wallis and Zeyuan Allen-Zhu and
+                   Yuanzhi Li and Shean Wang and Lu Wang and Weizhu Chen},
+  title         = {{LoRA}: Low-Rank Adaptation of Large Language Models},
+  year          = {2021},
+  eprint        = {2106.09685},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CL}
 }
 ```
+
+## Licensing
+
+The MoR code is distributed under [Apache-2.0](LICENSE), with third-party
+notices retained, including [lm-evaluation-harness](lm_eval/LICENSE.md).
+The standalone DS-LoRA adapter and tests carry the project's [MIT notice](LICENSE-MIT).

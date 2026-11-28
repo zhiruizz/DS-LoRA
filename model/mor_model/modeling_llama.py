@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple, Union
 
@@ -26,6 +28,7 @@ from transformers import LlamaConfig
 from transformers.utils.deprecation import deprecate_kwarg
 
 from model.kv_caches.cache_utils import Cache, StaticCache, DynamicCache, RecursiveDynamicCache
+from model.mor_model.ds_lora import DepthSelectiveLoRA, resolve_ds_lora_depths
 from model.base_model.modeling_llama import (
     LlamaModel, 
     LlamaForCausalLM, 
@@ -88,6 +91,8 @@ class MoRBaseModelOutputWithPast(ModelOutput):
     balancing_loss: Optional[torch.FloatTensor] = None
     balancing_ratio: Optional[torch.FloatTensor] = None
     router_z_loss: Optional[torch.FloatTensor] = None
+    ds_lora_loss: Optional[torch.FloatTensor] = None
+    ds_lora_usage: Optional[torch.FloatTensor] = None
 
 
 @dataclass
@@ -132,6 +137,8 @@ class MoRCausalLMOutputWithPast(ModelOutput):
     balancing_loss: Optional[torch.FloatTensor] = None
     balancing_ratio: Optional[torch.FloatTensor] = None
     router_z_loss: Optional[torch.FloatTensor] = None
+    ds_lora_loss: Optional[torch.FloatTensor] = None
+    ds_lora_usage: Optional[torch.FloatTensor] = None
     
     
 @add_start_docstrings(
@@ -218,6 +225,7 @@ class MoRLlamaModel(LlamaModel):
         balancing_loss = torch.tensor(0.0, device=hidden_states.device)
         balancing_ratio = torch.tensor(0.0, device=hidden_states.device)
         router_z_loss = torch.tensor(0.0, device=hidden_states.device)
+        ds_lora_losses, ds_lora_usages = [], []
         
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:            
             if output_hidden_states:
@@ -238,6 +246,10 @@ class MoRLlamaModel(LlamaModel):
                 )
             else:
                 if hasattr(decoder_layer, "mor") and decoder_layer.mor:
+                    layer_kwargs = flash_attn_kwargs
+                    if (getattr(decoder_layer, "ds_lora", None) is not None
+                            and attention_mask is not None and attention_mask.ndim == 2):
+                        layer_kwargs = {**flash_attn_kwargs, "ds_lora_token_mask": attention_mask}
                     layer_outputs = decoder_layer(
                         hidden_states,
                         attention_mask=causal_mask,
@@ -248,10 +260,13 @@ class MoRLlamaModel(LlamaModel):
                         cache_position=cache_position,
                         position_embeddings=position_embeddings,
                         prev_selected_tokens=prev_selected_tokens,
-                        **flash_attn_kwargs,
+                        **layer_kwargs,
                     )
                     if decoder_layer.mor_type == "expert":
                         prev_selected_tokens = layer_outputs.selected_tokens
+                        if layer_outputs.ds_lora_loss is not None:
+                            ds_lora_losses.append(layer_outputs.ds_lora_loss)
+                            ds_lora_usages.append(layer_outputs.ds_lora_usage)
                         if layer_outputs.sampling_loss is not None:
                             sampling_loss += layer_outputs.sampling_loss
                         if layer_outputs.sampling_acc is not None:
@@ -309,6 +324,8 @@ class MoRLlamaModel(LlamaModel):
             balancing_loss=balancing_loss,
             balancing_ratio=balancing_ratio,
             router_z_loss=router_z_loss,
+            ds_lora_loss=torch.stack(ds_lora_losses).mean() if ds_lora_losses else None,
+            ds_lora_usage=torch.stack(ds_lora_usages) if ds_lora_usages else None,
         )
         return output if return_dict else output.to_tuple()
 
@@ -326,6 +343,8 @@ class MoRLlamaForCausalLM(LlamaForCausalLM):
     
     def transform_layer_to_mor_expert(self, cfg):
         from model.mor_model.expert_choice_router import MoRLlamaDecoderLayer
+
+        adapter_depths = resolve_ds_lora_depths(cfg)
         
         capacity = [float(cap) for cap in cfg.mor.capacity.split(',')]
         # warmup_step for capacity_factor
@@ -360,6 +379,16 @@ class MoRLlamaForCausalLM(LlamaForCausalLM):
                 + [self.model.layers[-1]]
             )
     
+        if adapter_depths:
+            # Attach after creating all MoR routers so a matched seed gives the same backbone.
+            recursion_layers = [layer for layer in self.model.layers if getattr(layer, "mor", False)]
+            for depth in adapter_depths:
+                layer = recursion_layers[depth]
+                weight = layer.block[-1].post_attention_layernorm.weight
+                layer.ds_lora = DepthSelectiveLoRA(self.config, cfg.mor.ds_lora).to(
+                    device=weight.device, dtype=weight.dtype,
+                )
+
     def transform_layer_to_mor_token(self, cfg):
         from model.mor_model.token_choice_router import MoRLlamaDecoderLayer
                 
@@ -511,4 +540,6 @@ class MoRLlamaForCausalLM(LlamaForCausalLM):
             balancing_loss=outputs.balancing_loss,
             balancing_ratio=outputs.balancing_ratio,
             router_z_loss=outputs.router_z_loss,
+            ds_lora_loss=outputs.ds_lora_loss,
+            ds_lora_usage=outputs.ds_lora_usage,
         )

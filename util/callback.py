@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os 
 import sys
 import json
@@ -7,16 +9,10 @@ import subprocess
 from collections import defaultdict 
 from omegaconf import OmegaConf, open_dict
 
-import wandb 
 import torch
-from torch.utils.tensorboard import SummaryWriter 
 from transformers import TrainerCallback, TrainingArguments, TrainerState, TrainerControl
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 
-import lm_eval
-from lm_eval import evaluator, utils
-from lm_eval.tasks import TaskManager
-from lm_eval.utils import make_table
 from transformers.trainer_callback import CallbackHandler
 
 
@@ -45,9 +41,14 @@ class EvalCallback(TrainerCallback):
         self.cfg = cfg
         self.tokenizer = tokenizer
         if self.cfg.get("tensorboard"):
+            from torch.utils.tensorboard import SummaryWriter
+
             self.writer = SummaryWriter(self.cfg.tensorboard_dir)
     
     def get_tasks(self, cfg):
+        from lm_eval import utils
+        from lm_eval.tasks import TaskManager
+
         task_manager = TaskManager("INFO")
         tasks = cfg.tasks
                                    
@@ -98,6 +99,8 @@ class EvalCallback(TrainerCallback):
             return task_names
 
     def get_model(self, args, **kwargs):
+        from lm_eval.api.registry import get_model
+
         model = kwargs["model"]
             
         eval_cfg = self.cfg.get("evaluation")
@@ -112,7 +115,7 @@ class EvalCallback(TrainerCallback):
                 eval_cfg.batch_size = args.gradient_accumulation_steps * args.per_device_train_batch_size * args.world_size
             warnings.warn(f"If you want to specify the batch_size, use eval_cfg.batch_size")
 
-        model = lm_eval.api.registry.get_model("hf")(
+        model = get_model("hf")(
             pretrained=model, tokenizer=self.tokenizer, 
             device=eval_cfg.device, batch_size=eval_cfg.batch_size,
             add_bos_token=self.cfg.get("add_bos_token", False),
@@ -122,6 +125,9 @@ class EvalCallback(TrainerCallback):
 
     def on_step_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         if state.is_world_process_zero and state.global_step % self.cfg.evaluation.eval_steps == 0:
+            from lm_eval import evaluator
+            from lm_eval.utils import make_table
+
             model, eval_cfg = self.get_model(args, **kwargs)
             
             task_names = self.get_tasks(eval_cfg)
@@ -140,6 +146,8 @@ class EvalCallback(TrainerCallback):
                     print(make_table(results, "groups"))
                                     
                 if self.cfg.get("wandb"):
+                    import wandb
+
                     wandb_log = defaultdict(float)
                     for task_name, metrics in results["results"].items():
                         for metric_name, value in metrics.items():

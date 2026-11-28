@@ -1,10 +1,14 @@
+# Modified for the DS-LoRA integration.
+
 import os
 import yaml
 import copy
 import math
 import warnings
 from pathlib import Path
-from paths import SAVE_DIR, DATA_DIR, PROJECT_ROOT, HF_CACHE_DIR; os.environ["TRANSFORMERS_CACHE"] = HF_CACHE_DIR
+from paths import SAVE_DIR, DATA_DIR, PROJECT_ROOT, HF_CACHE_DIR
+
+os.environ.setdefault("HF_HOME", HF_CACHE_DIR)
 from typing import Callable, List, Optional, Tuple, Union, Dict # Added Dict
 from dataclasses import dataclass
 from omegaconf import DictConfig, OmegaConf
@@ -25,16 +29,17 @@ from transformers.utils import ModelOutput
 from transformers.processing_utils import Unpack
 
 from lm_dataset.language_modeling_dataset import LanguageModelingDataset
+from lm_dataset.load_dataset import LM_DATASETS as PRETRAIN_DATASETS
 from lm_dataset.data_preprocessing import AddLabels, RemoveIndex
 from model.util import load_model_from_config
 from model.sharing_strategy import SHARING_STRATEGY
-from model.relaxation.util import relax_weight_sharing
 from util.tokenizer import load_tokenizer_from_config
 from util.config import preprocess_config
 from util.misc import get_torch_dtype, get_latest_checkpoint_path
 
 # LM_DATASETS definition (same as in the original code)
 LM_DATASETS = {
+    "wikitext103_validation": {**PRETRAIN_DATASETS["wikitext103"], "split": "validation"},
     "slimpajama": {"path": f"{DATA_DIR}/slimpajama", "split": "train"},
     "slimpajama_chunk1": {"path": "json", "data_files": f"{DATA_DIR}/slimpajama_chunk1/*.jsonl", "split": "train"},
     "slimpajama_test": {"path": "json", "data_files": f"{DATA_DIR}/slimpajama_test/*.jsonl", "split": "train"},
@@ -50,7 +55,7 @@ LM_DATASETS = {
 }
 
 
-def load_dataset_from_config(cfg, tokenizer):
+def load_dataset_from_config(cfg, tokenizer, validation_file=None):
     dataset_name_str = cfg.dataset # cfg.dataset might be a string or already a list
     if isinstance(dataset_name_str, str):
         dataset_names = [ds.strip() for ds in dataset_name_str.split(',')]
@@ -71,7 +76,10 @@ def load_dataset_from_config(cfg, tokenizer):
         dataset_type = "lm"
         loaded_datasets = []
         for ds_name in dataset_names:
-            _dataset = load_dataset(**LM_DATASETS[ds_name], streaming=True)
+            dataset_args = LM_DATASETS[ds_name]
+            if ds_name == "wikitext103_validation" and validation_file is not None:
+                dataset_args = {"path": "parquet", "data_files": {"validation": validation_file}, "split": "validation"}
+            _dataset = load_dataset(**dataset_args, streaming=True)
             if ds_name == "starcoderdata":
                 _dataset = _dataset.rename_column("content", "text") # Ensure renaming happens before appending
             loaded_datasets.append(_dataset)
@@ -92,6 +100,7 @@ def load_dataset_from_config(cfg, tokenizer):
 
     if dataset_type == "lm":
         return LanguageModelingDataset(final_dataset, tokenizer,
+                                    continuous=dataset_names != ["wikitext103_validation"],
                                     max_length=cfg.max_length,
                                     transforms=transforms,
                                     global_shuffling=cfg.get("global_shuffling", False),
@@ -101,19 +110,30 @@ def load_dataset_from_config(cfg, tokenizer):
         raise ValueError(f"Unknown dataset type: {dataset_type}")
 
 
-def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
+def evaluate_model(
+    exp_name: str,
+    global_sample_number: int,
+    dataset_name: str = "fineweb_test",
+    validation_file: Optional[str] = None,
+) -> Optional[float]:
     """
-    Evaluates a model specified by exp_name on the fineweb_test dataset.
+    Evaluates a saved experiment on fixed-length validation sequences.
     Returns the average loss if successful, None otherwise.
     """
+    strict_validation = dataset_name == "wikitext103_validation"
     print(f"Evaluating experiment: {exp_name}")
-    cfg_path = os.path.join(PROJECT_ROOT, "conf/pretrain", f"{exp_name}.yaml")
+    checkpoint_dir = os.path.join(SAVE_DIR, "pretrain", exp_name)
+    cfg_path = os.path.join(checkpoint_dir, "ds_lora_config.yaml")
     if not os.path.exists(cfg_path):
+        cfg_path = os.path.join(PROJECT_ROOT, "conf/pretrain", f"{exp_name}.yaml")
+    if not os.path.exists(cfg_path):
+        if strict_validation:
+            raise FileNotFoundError(f"Training configuration for {exp_name} was not found at {cfg_path}.")
         print(f"Configuration file not found for {exp_name} at {cfg_path}. Skipping.")
         return None
 
     cfg = OmegaConf.load(cfg_path)
-    cfg = preprocess_config(cfg) # This should handle setting default max_length if not present
+    cfg = preprocess_config(cfg, detect_resume=False)
 
     cfg.resume_from_checkpoint = False
     
@@ -130,6 +150,8 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
         model.set_kv_sharing_config(cfg)
 
     if cfg.get("relaxation") and cfg.relaxation.get("enable"):
+        from model.relaxation.util import relax_weight_sharing
+
         model = relax_weight_sharing(cfg, model, lora_init_dict=lora_init_dict)
 
         if cfg.get("resume_from_checkpoint"): # Check if resume_from_checkpoint is True
@@ -172,7 +194,6 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
             raise ValueError(f"Unknown MoR type {cfg.mor.type}.")
 
     # Define checkpoint paths for the main experiment
-    checkpoint_dir = os.path.join(SAVE_DIR, "pretrain", exp_name)
     pytorch_model_path = os.path.join(checkpoint_dir, "pytorch_model.bin")
     safetensors_model_path = os.path.join(checkpoint_dir, "model.safetensors")
 
@@ -199,6 +220,8 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
             # Similarly, could return None here.
 
     if not main_checkpoint_loaded:
+        if strict_validation:
+            raise RuntimeError(f"Could not load the checkpoint for {exp_name} from {checkpoint_dir}.")
         warnings.warn(f"No main checkpoint found or loaded for {exp_name} at {checkpoint_dir}. Evaluation might use base/relaxation weights or be inaccurate. Skipping further evaluation for this experiment.")
         # Clean up before returning if model was partially initialized
         del model
@@ -208,10 +231,10 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
 
     # Load dataset
     cfg_for_dataset = deepcopy(cfg)
-    cfg_for_dataset.dataset = "fineweb_test"
+    cfg_for_dataset.dataset = dataset_name
 
     tokenizer = load_tokenizer_from_config(cfg_for_dataset)
-    dataset = load_dataset_from_config(cfg_for_dataset, tokenizer)
+    dataset = load_dataset_from_config(cfg_for_dataset, tokenizer, validation_file)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device, dtype=get_torch_dtype(cfg))
@@ -221,7 +244,7 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
     evaluated_samples = 0
     avg_loss = None # Initialize avg_loss
 
-    print(f"Starting evaluation for {exp_name} on fineweb_test using device: {device}...")
+    print(f"Starting evaluation for {exp_name} on {dataset_name} using device: {device}...")
     try:
         for i, sample in enumerate(dataset):
             if i >= global_sample_number:
@@ -236,7 +259,7 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         labels=labels,
-                        use_cache=True,
+                        use_cache=not strict_validation,
                         output_attentions=False,
                         output_hidden_states=False,
                         return_dict=True,
@@ -244,17 +267,27 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
                 total_loss += output.loss.item()
                 evaluated_samples += 1
             except Exception as e:
+                if strict_validation:
+                    raise
                 print(f"Error processing sample {i} for {exp_name}: {e}")
                 continue
 
         if evaluated_samples > 0:
-            avg_loss = round(total_loss / evaluated_samples, 4)
-            print(f"Experiment: {exp_name}, fineweb_test loss ({evaluated_samples} samples): {avg_loss}")
+            avg_loss = total_loss / evaluated_samples
+            print(f"Experiment: {exp_name}, {dataset_name} loss ({evaluated_samples} samples): {avg_loss:.6f}")
+            if strict_validation:
+                print(f"Perplexity: {math.exp(avg_loss):.6f}")
+            else:
+                avg_loss = round(avg_loss, 4)
         else:
+            if strict_validation:
+                raise ValueError(f"No complete validation blocks for {exp_name}.")
             print(f"Experiment: {exp_name}, No samples were evaluated successfully.")
             avg_loss = None # Explicitly set to None if no samples evaluated
 
     except Exception as e:
+        if strict_validation:
+            raise
         print(f"An error occurred during evaluation for {exp_name}: {e}")
         avg_loss = None # Set to None on major evaluation error
         
@@ -264,7 +297,7 @@ def evaluate_model(exp_name: str, global_sample_number: int) -> Optional[float]:
         del tokenizer
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return avg_loss
+    return avg_loss
 
 
 def main():
@@ -289,7 +322,13 @@ def main():
         help="Path to save the JSON file with evaluation results."
     )
 
+    parser.add_argument("--dataset", choices=["fineweb_test", "wikitext103_validation"], default="fineweb_test")
+    parser.add_argument("--validation_file", help="Local parquet file for the WikiText-103 validation split.")
     args = parser.parse_args()
+    if args.validation_file and args.dataset != "wikitext103_validation":
+        parser.error("--validation_file requires --dataset wikitext103_validation")
+    if args.sample_number <= 0:
+        parser.error("--sample_number must be positive")
     experiment_names = args.exp_names
     global_sample_number = args.sample_number
     output_file_path = args.output_file
@@ -304,7 +343,7 @@ def main():
     all_results: Dict[str, Optional[float]] = {} # Initialize dictionary to store all results
 
     for exp_name in experiment_names:
-        loss = evaluate_model(exp_name, global_sample_number)
+        loss = evaluate_model(exp_name, global_sample_number, args.dataset, args.validation_file)
         all_results[exp_name] = loss # loss can be float or None
         print("-" * 70)
 

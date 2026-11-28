@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os
 import time
 import glob
@@ -58,6 +60,7 @@ if is_accelerate_available():
     if is_deepspeed_available():
         from accelerate.utils import DeepSpeedSchedulerWrapper
     
+from model.mor_model.ds_lora import resolve_ds_lora_depths
 from util.losses import DISTILL_LOSSES
 from util.misc import get_iterator
 from util.callback import MoRCallbackHandler, MorSaveCallback
@@ -78,6 +81,9 @@ class MoRTrainer(Trainer):
         self.bal_tr_entropy = torch.tensor(0.0).to(self.args.device)  # for logging balancing_entropy from MoR
         self.router_z_loss = torch.tensor(0.0).to(self.args.device)  # for logging router_z_loss from MoR
         self.cfg = cfg
+        self.ds_lora_depths = resolve_ds_lora_depths(cfg)
+        if self.ds_lora_depths:
+            self.ds_lora_stats = torch.zeros(2 + len(self.ds_lora_depths), device=self.args.device)
         
     def create_optimizer(self):
         """
@@ -615,6 +621,7 @@ class MoRTrainer(Trainer):
                 update_step += 1
                 num_batches = args.gradient_accumulation_steps if update_step != (total_updates - 1) else remainder
                 batch_samples, num_items_in_batch = self.get_batch_samples(epoch_iterator, num_batches, args.device)
+                self.current_gradient_accumulation_steps = len(batch_samples)
                 for i, inputs in enumerate(batch_samples):
                     step += 1
                     do_sync_step = (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
@@ -892,8 +899,9 @@ class MoRTrainer(Trainer):
             return loss_mb.reduce_mean().detach().to(self.args.device)
         
         with self.compute_loss_context_manager():
-            loss, sampling_loss, sampling_acc, sampling_topk_acc, uniformity, dead_token_seq, balancing_loss, balancing_ratio, router_z_loss \
-                = self.compute_loss(model, inputs, num_items_in_batch=num_items_in_batch)
+            metrics = self.compute_loss(model, inputs, num_items_in_batch=num_items_in_batch)
+            (loss, sampling_loss, sampling_acc, sampling_topk_acc, uniformity, dead_token_seq,
+             balancing_loss, balancing_ratio, router_z_loss, ds_lora_loss, ds_lora_usage) = metrics
             
         if self.cfg.mor.type == "expert":
             if self.cfg.mor.expert.sampling == "aux_loss":
@@ -914,6 +922,16 @@ class MoRTrainer(Trainer):
             z_coeff = self.cfg.mor.get("z_coeff", 0.001)
             total_loss = total_loss + z_coeff * router_z_loss
             
+        if ds_lora_loss is not None:
+            aux_loss = ds_lora_loss
+            if self.model_accepts_loss_kwargs or self.compute_loss_func is not None:
+                # LM loss is already normalized across accumulated microbatches.
+                aux_loss = aux_loss / self.current_gradient_accumulation_steps
+            total_loss = total_loss + aux_loss
+            self.ds_lora_stats[0] += 1
+            self.ds_lora_stats[1] += ds_lora_loss.detach().mean()
+            self.ds_lora_stats[2:] += ds_lora_usage.detach().reshape(-1, len(self.ds_lora_depths)).mean(dim=0)
+
         del inputs
         if (
             self.args.torch_empty_cache_steps is not None
@@ -1052,8 +1070,13 @@ class MoRTrainer(Trainer):
             balancing_loss *= self.accelerator.num_processes
             router_z_loss *= self.accelerator.num_processes
             
-        return (loss, sampling_loss, sampling_acc, sampling_topk_acc, uniformity, dead_token_seq, \
-            balancing_loss, balancing_ratio, router_z_loss)
+        if return_outputs:
+            return loss, outputs
+
+        ds_lora_loss = outputs.get("ds_lora_loss") if isinstance(outputs, dict) else None
+        ds_lora_usage = outputs.get("ds_lora_usage") if isinstance(outputs, dict) else None
+        return (loss, sampling_loss, sampling_acc, sampling_topk_acc, uniformity, dead_token_seq,
+                balancing_loss, balancing_ratio, router_z_loss, ds_lora_loss, ds_lora_usage)
 
     def _maybe_log_save_evaluate(self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time):
         if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
@@ -1103,6 +1126,14 @@ class MoRTrainer(Trainer):
                 logs["balancing_entropy"] = round(bal_tr_entropy_scalar / (self.state.global_step - self._globalstep_last_logged), 4)
                 logs["router_z_loss"] = round(router_z_loss_scalar / (self.state.global_step - self._globalstep_last_logged), 4)
             
+            if self.ds_lora_depths:
+                stats = self._nested_gather(self.ds_lora_stats).reshape(-1, self.ds_lora_stats.numel()).sum(dim=0)
+                means = (stats[1:] / stats[0].clamp_min(1)).tolist()
+                logs["ds_lora_usage_loss"] = means[0]
+                for depth, usage in zip(self.ds_lora_depths, means[1:]):
+                    logs[f"ds_lora_usage_depth_{depth}"] = usage
+                self.ds_lora_stats.zero_()
+
             if grad_norm is not None:
                 logs["grad_norm"] = grad_norm.detach().item() if isinstance(grad_norm, torch.Tensor) else grad_norm
             logs["learning_rate"] = self._get_learning_rate()

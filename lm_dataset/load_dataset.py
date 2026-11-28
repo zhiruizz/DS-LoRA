@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os
 import json
 import warnings
@@ -14,6 +16,7 @@ num_proc = 24
 
 # arguments for the load_dataset function
 LM_DATASETS = {
+    "wikitext103": {"path": "Salesforce/wikitext", "name": "wikitext-103-raw-v1", "split": "train"},
     "slimpajama": {"path": f"{DATA_DIR}/slimpajama", "split": "train"},
     "slimpajama_chunk1": {"path": "json", "data_files": f"{DATA_DIR}/slimpajama_chunk1/*.jsonl", "split": "train"},
     "cosmopedia": {"path": f"{DATA_DIR}/cosmopedia-v2", "split": "train"},

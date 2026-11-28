@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -301,6 +303,7 @@ class LlamaDecoderLayer(nn.Module):
         use_cache: Optional[bool] = False,
         cache_position: Optional[torch.LongTensor] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
+        ffn_adapter: Optional[Callable] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
         residual = hidden_states
@@ -324,12 +327,16 @@ class LlamaDecoderLayer(nn.Module):
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
+        ffn_output = self.mlp(hidden_states)
+        if ffn_adapter is not None:
+            ffn_output, adapter_stats = ffn_adapter(hidden_states, ffn_output)
+        hidden_states = residual + ffn_output
 
         outputs = (hidden_states,)
         if output_attentions:
             outputs += (self_attn_weights,)
+        if ffn_adapter is not None:
+            outputs += (adapter_stats,)
 
         return outputs
 

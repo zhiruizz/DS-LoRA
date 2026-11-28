@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os 
 os.environ["HYDRA_FULL_ERROR"] = "1"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -13,13 +15,12 @@ import torch.nn as nn
 import torch.distributed as dist
 from omegaconf import DictConfig, OmegaConf 
 from copy import deepcopy
-from transformers import TrainingArguments, Trainer
+from transformers import TrainingArguments, Trainer, set_seed
 from accelerate import Accelerator
 
 from lm_dataset.load_dataset import LM_DATASETS, load_dataset_from_config 
 from model.util import load_model_from_config
 from model.sharing_strategy import SHARING_STRATEGY
-from model.relaxation.util import relax_weight_sharing
 from util.config import preprocess_config
 from util.tokenizer import load_tokenizer_from_config 
 from util.trainer_pt import MoRTrainer
@@ -30,6 +31,8 @@ from util.misc import print_trainable_parameters, get_latest_checkpoint_path, pr
 @hydra.main(config_path="conf/pretrain", config_name="yymmdd_pretrain")
 def main(cfg: DictConfig):
     cfg = preprocess_config(cfg)
+    if "seed" in cfg:
+        set_seed(cfg.seed)
     
     if cfg.wandb and cfg.get("wandb_run_id") is None:
         characters = string.ascii_letters + string.digits
@@ -53,6 +56,7 @@ def main(cfg: DictConfig):
         os.environ["WANDB LOG MODEL"] = "false"
     
     launcher_type = get_launcher_type()
+    deepspeed_config = cfg.get("deepspeed") if launcher_type == "deepspeed" else None
     
     print ("Loading tokenizers...")
     tokenizer = load_tokenizer_from_config(cfg)
@@ -76,6 +80,8 @@ def main(cfg: DictConfig):
         model.set_kv_sharing_config(cfg)
         
     if cfg.get("relaxation") and cfg.relaxation.get("enable"):
+        from model.relaxation.util import relax_weight_sharing
+
         model = relax_weight_sharing(cfg, model, lora_init_dict=lora_init_dict)
         
         if cfg.resume_from_checkpoint:
@@ -104,6 +110,7 @@ def main(cfg: DictConfig):
         lr_scheduler_type=cfg.get("lr_scheduler_type", "cosine_with_min_lr"),
         lr_scheduler_kwargs=dict(cfg.get("lr_scheduler_kwargs", {"min_lr_rate": 0.1,})),
         learning_rate=cfg.learning_rate,
+        seed=cfg.get("seed", 42),
         adam_beta1=cfg.adam_beta1,
         adam_beta2=cfg.adam_beta2,
         weight_decay=cfg.weight_decay,
@@ -114,7 +121,7 @@ def main(cfg: DictConfig):
         logging_steps=cfg.logging_steps,
         save_steps=cfg.save_steps,
         save_total_limit=cfg.save_total_limit,
-        save_safetensors=False if launcher_type == "accelerate" else True,
+        save_safetensors=deepspeed_config is not None,
         gradient_accumulation_steps=cfg.gradient_accumulation_steps,
         gradient_checkpointing=cfg.gradient_checkpointing,
         max_grad_norm=cfg.max_grad_norm,
@@ -125,7 +132,7 @@ def main(cfg: DictConfig):
         report_to=report_to,
         run_name=cfg.wandb_run_name,
         logging_dir=cfg.tensorboard_dir,
-        deepspeed=cfg.deepspeed if launcher_type == "deepspeed" else None,
+        deepspeed=deepspeed_config,
         log_on_each_node=False,
     )
     
@@ -155,6 +162,8 @@ def main(cfg: DictConfig):
     trainer.save_metrics("pretrain", metrics)
     trainer.save_state()
     trainer.save_model()
+    if (cfg.get("mor") or {}).get("ds_lora") is not None and trainer.is_world_process_zero():
+        OmegaConf.save(cfg, os.path.join(train_args.output_dir, "ds_lora_config.yaml"), resolve=True)
     
     if cfg.relaxation.get("enable"):
         trainer.model.base_model.model.save_pretrained(train_args.output_dir, safe_serialization=False)

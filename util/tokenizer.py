@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os
 
 from transformers import AutoTokenizer
@@ -8,13 +10,16 @@ else:
     local_files_only = os.environ["WANDB_MODE"] == "offline"
 
 TOKENIZERS = {
-    "smollm": AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-135M", local_files_only=local_files_only),
-    "smollm2": AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M", local_files_only=local_files_only),
+    "smollm": "HuggingFaceTB/SmolLM-135M",
+    "smollm2": "HuggingFaceTB/SmolLM2-135M",
 }
 
 
 def load_tokenizer_from_config(cfg):
-    tokenizer = TOKENIZERS[cfg.tokenizer]
+    tokenizer = AutoTokenizer.from_pretrained(
+        cfg.get("tokenizer_name_or_path") or TOKENIZERS[cfg.tokenizer],
+        local_files_only=cfg.get("local_files_only", local_files_only),
+    )
     if tokenizer.pad_token is None:
         if cfg.tokenizer in ["smollm", "smollm2"]:
             # '<|endoftext|>'

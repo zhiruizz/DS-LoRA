@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 import os
 import warnings
 
@@ -5,11 +7,12 @@ import copy
 import torch 
 from omegaconf import DictConfig, OmegaConf, open_dict
 
+from model.mor_model.ds_lora import resolve_ds_lora_depths
 from util.misc import check_saved_checkpoint
 from paths import PROJECT_ROOT, SAVE_DIR
 
 
-def preprocess_config(cfg: DictConfig):
+def preprocess_config(cfg: DictConfig, *, detect_resume: bool = True):
     print("Preprocess Config ".center(80, "-"))
     
     if cfg.precision not in ["fp32", "fp16", "bf16"]:
@@ -71,7 +74,7 @@ def preprocess_config(cfg: DictConfig):
         print(f"Setting output_dir  : {cfg.name}")
         cfg.output_dir = cfg.name
     
-    if check_saved_checkpoint(cfg, SAVE_DIR):
+    if detect_resume and check_saved_checkpoint(cfg, SAVE_DIR):
         cfg.resume_from_checkpoint = True
         warnings.warn("Resume from latest checkpoint. If you want to train from scratch, please delete the checkpoint directory.")
         
@@ -139,6 +142,7 @@ def preprocess_config(cfg: DictConfig):
                 if capacity[i] < capacity[i + 1]:
                     raise ValueError("capacity should be in descending order")
         
+    resolve_ds_lora_depths(cfg)
     print ("-" * 80)
     return cfg
 

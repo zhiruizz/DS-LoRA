@@ -1,3 +1,6 @@
+# Modified for the DS-LoRA integration.
+
+from functools import partial
 from typing import Callable, List, Optional, Tuple, Union
 
 import copy
@@ -87,6 +90,7 @@ class MoRLlamaDecoderLayer(nn.Module):
         
         self.config = config
         self.block = block
+        self.ds_lora = None
         self.cfg = cfg
         self.capacity_factor = capacity_factor
         self.cap_warmup_step = cap_warmup_step  # warm_up step for capacity_factor
@@ -134,6 +138,7 @@ class MoRLlamaDecoderLayer(nn.Module):
         cache_position: Optional[torch.LongTensor] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         prev_selected_tokens: Optional[torch.LongTensor] = None,
+        ds_lora_token_mask: Optional[torch.Tensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs]
     ):          
         total_x = x
@@ -230,11 +235,23 @@ class MoRLlamaDecoderLayer(nn.Module):
         if "kv_sharing" in self.cfg and self.cfg.kv_sharing.enable and "update_cache" in self.cfg.kv_sharing and self.cfg.kv_sharing.update_cache:
             kwargs["selected_tokens"] = selected_tokens
         
-        """STEP 4: forward block"""     
-        if "kv_sharing" in self.cfg and self.cfg.kv_sharing.enable:
+        shared_kv = "kv_sharing" in self.cfg and self.cfg.kv_sharing.enable
+        if self.ds_lora is not None:
+            valid_tokens = None
+            if ds_lora_token_mask is not None:
+                valid_tokens = ds_lora_token_mask[:, -seq_len:].gather(1, selected_tokens.squeeze(-1))
+            ffn_adapter = partial(
+                self.ds_lora, valid_tokens=valid_tokens, selected_tokens=selected_tokens if shared_kv else None,
+            )
+            last_block_kwargs = {**kwargs, "ffn_adapter": ffn_adapter}
+        else:
+            last_block_kwargs = kwargs
+
+        """STEP 4: forward block"""
+        if shared_kv:
             top_k_tokens = total_x.clone()
                 
-            for blk in self.block:
+            for index, blk in enumerate(self.block):
                 outputs = blk(
                     top_k_tokens,
                     attention_mask=attention_mask,
@@ -244,7 +261,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                     use_cache=use_cache,
                     cache_position=cache_position,
                     position_embeddings=position_embeddings,
-                    **kwargs
+                    **(last_block_kwargs if index == len(self.block) - 1 else kwargs)
                 )
                 top_k_tokens = outputs[0]
             top_k_tokens_processed = torch.gather(outputs[0], dim=1, index=indices_expanded)
@@ -270,7 +287,7 @@ class MoRLlamaDecoderLayer(nn.Module):
             if cache_position is not None:
                 cache_position = torch.gather(cache_position.expand(bs, -1), dim=1, index=selected_tokens.squeeze(-1)) 
                 
-            for blk in self.block:
+            for index, blk in enumerate(self.block):
                 outputs = blk(
                     top_k_tokens,
                     attention_mask=attention_mask,
@@ -280,7 +297,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                     use_cache=use_cache,
                     cache_position=cache_position,
                     position_embeddings=position_embeddings,
-                    **kwargs
+                    **(last_block_kwargs if index == len(self.block) - 1 else kwargs)
                 )
                 top_k_tokens = outputs[0]
             top_k_tokens_processed = outputs[0]
@@ -301,9 +318,10 @@ class MoRLlamaDecoderLayer(nn.Module):
         else:
             router_z_loss = None
                 
+        ds_lora_loss, ds_lora_usage = outputs[-1] if self.ds_lora is not None else (None, None)
         return MoRLayerOutputWithPast(
             hidden_state=total_x,
-            attention_weights=outputs[1:],
+            attention_weights=outputs[1:-1] if self.ds_lora is not None else outputs[1:],
             selected_tokens=selected_tokens,
             sampling_loss=sampling_loss if self.training else None,
             sampling_acc=sampling_acc if self.training else None,
@@ -313,4 +331,6 @@ class MoRLlamaDecoderLayer(nn.Module):
             balancing_loss=None,
             balancing_ratio=None,
             router_z_loss=router_z_loss if self.training else None,
+            ds_lora_loss=ds_lora_loss,
+            ds_lora_usage=ds_lora_usage,
         )

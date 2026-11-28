@@ -1,3 +1,5 @@
+# Modified for the DS-LoRA integration.
+
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple, Union
 
@@ -73,3 +75,5 @@ class MoRLayerOutputWithPast(ModelOutput):
     balancing_loss: Optional[torch.FloatTensor] = None
     balancing_ratio: Optional[torch.FloatTensor] = None
     router_z_loss: Optional[torch.FloatTensor] = None
+    ds_lora_loss: Optional[torch.FloatTensor] = None
+    ds_lora_usage: Optional[torch.FloatTensor] = None
