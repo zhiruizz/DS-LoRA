@@ -135,4 +135,4 @@ Please cite DS-LoRA and the upstream MoR paper when using this implementation.
 
 The MoR code is distributed under [Apache-2.0](LICENSE), with third-party
 notices retained, including [lm-evaluation-harness](lm_eval/LICENSE.md).
-The standalone DS-LoRA adapter and tests carry the project's [MITNC-1.0 license](LICENSE-MITNC).
+The standalone DS-LoRA adapter and tests carry the project's [MITNC-1.1 license](LICENSE-MITNC).
